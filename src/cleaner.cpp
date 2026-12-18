@@ -62,6 +62,14 @@ int EffectiveThresholdHours(const CleanupOptions& options, CleanupCategory categ
     return options.ageThresholdHours;
 }
 
+// 仅重启清理前确实在运行的服务，避免改变用户原本已停止的状态。
+// 重启失败计入失败数，便于在完成提示中体现。
+void RestartServiceIfNeeded(const std::wstring& name, bool wasRunning,
+                            std::atomic<int64_t>& failures) {
+    if (!wasRunning || IsServiceRunning(name)) return;
+    if (!StartServiceByName(name)) ++failures;
+}
+
 } // namespace
 
 Cleaner::Cleaner() {}
@@ -172,7 +180,9 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
         case CleanupCategory::HibernationFile: {
             if (progressCb) progressCb(item.category, L"Disabling hibernation...", 0);
             if (!DisableHibernate()) return false;
-            // powercfg 删除 hiberfil.sys 后按扫描大小计入释放量
+            // 验证 hiberfil.sys 确实消失后才计入释放量，避免命令“假成功”时虚报
+            const std::wstring hiberPath = GetSystemDrive() + L"hiberfil.sys";
+            if (item.size > 0 && FileExists(hiberPath)) return false;
             bytesFreed_ += item.size;
             filesDeleted_ += item.fileCount;
             return true;
@@ -183,6 +193,8 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
         }
         case CleanupCategory::SearchIndex: {
             if (progressCb) progressCb(item.category, L"Clearing search index cache...", 0);
+            // 仅重启清理前确实在运行的服务，不擅自改变用户原本已停止的状态。
+            const bool wasRunning = IsServiceRunning(L"WSearch");
             // 等待 WSearch 服务真正停止后再删除索引文件，避免文件被占用
             StopServiceAndWait(L"WSearch");
             bool success = true;
@@ -193,11 +205,12 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
                     success &= CleanupFile(p, item.category);
                 }
             }
-            StartServiceByName(L"WSearch");
+            RestartServiceIfNeeded(L"WSearch", wasRunning, filesFailed_);
             return success;
         }
         case CleanupCategory::FontCache: {
             if (progressCb) progressCb(item.category, L"Clearing font cache...", 0);
+            const bool wasRunning = IsServiceRunning(L"FontCache");
             StopServiceAndWait(L"FontCache");
             bool success = true;
             for (const auto& p : GetCategoryPaths(item.category)) {
@@ -205,11 +218,15 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
                     success &= CleanupTree(p, item.category, progressCb);
                 }
             }
-            StartServiceByName(L"FontCache");
+            RestartServiceIfNeeded(L"FontCache", wasRunning, filesFailed_);
             return success;
         }
         case CleanupCategory::WindowsUpdate: {
             if (progressCb) progressCb(item.category, L"Clearing Windows Update cache...", 0);
+            // 只清理扫描时登记的 Download 目录：与界面显示的大小保持一致。
+            // 不再整目录删除 SoftwareDistribution（会误删 DataStore 更新数据库与历史）。
+            const bool wuWasRunning = IsServiceRunning(L"wuauserv");
+            const bool bitsWasRunning = IsServiceRunning(L"bits");
             // 等待服务完全停止，避免 SoftwareDistribution 文件被占用
             StopServiceAndWait(L"wuauserv");
             StopServiceAndWait(L"bits");
@@ -219,24 +236,20 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
                     success &= CleanupTree(p, item.category, progressCb);
                 }
             }
-            // 同时清理 SoftwareDistribution 根目录下的残留数据
-            std::wstring root = GetWindowsDir() + L"\\SoftwareDistribution";
-            if (DirectoryExists(root)) {
-                success &= CleanupTree(root, item.category, progressCb);
-            }
-            StartServiceByName(L"wuauserv");
-            StartServiceByName(L"bits");
+            RestartServiceIfNeeded(L"wuauserv", wuWasRunning, filesFailed_);
+            RestartServiceIfNeeded(L"bits", bitsWasRunning, filesFailed_);
             return success;
         }
         case CleanupCategory::PrintSpooler: {
             if (progressCb) progressCb(item.category, L"Clearing print spooler...", 0);
             // 停止后台打印服务后再清理假脱机文件，完成后重新启动
+            const bool wasRunning = IsServiceRunning(L"Spooler");
             StopServiceAndWait(L"Spooler");
             std::wstring spool = GetSystemDir() + L"\\spool\\PRINTERS";
             bool success = DirectoryExists(spool)
                 ? CleanupTree(spool, item.category, progressCb)
                 : true;
-            StartServiceByName(L"Spooler");
+            RestartServiceIfNeeded(L"Spooler", wasRunning, filesFailed_);
             return success;
         }
         case CleanupCategory::MemoryDump: {
@@ -248,14 +261,15 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
                 winDir + L"\\LiveKernelReports"
             };
             // 逐项清理并统计，避免再叠加扫描大小导致重复计数
+            bool success = true;
             for (const auto& dp : dumpPaths) {
                 if (DirectoryExists(dp)) {
-                    CleanupTree(dp, item.category, progressCb);
-                } else {
-                    CleanupFile(dp, item.category);
+                    success &= CleanupTree(dp, item.category, progressCb);
+                } else if (FileExists(dp)) {
+                    success &= CleanupFile(dp, item.category);
                 }
             }
-            return true;
+            return success;
         }
         case CleanupCategory::CrashDumpSettings: {
             // 关闭崩溃转储与 WER（可通过系统属性重新开启）
@@ -281,15 +295,16 @@ bool Cleaner::CleanupCategoryItem(const CleanupItem& item, const CleanupProgress
             break;
     }
 
+    bool success = true;
     for (const auto& path : GetCategoryPaths(item.category)) {
         if (stopRequested_) break;
         if (DirectoryExists(path)) {
-            CleanupTree(path, item.category, progressCb);
+            success &= CleanupTree(path, item.category, progressCb);
         } else if (FileExists(path)) {
-            CleanupFile(path, item.category);
+            success &= CleanupFile(path, item.category);
         }
     }
-    return true;
+    return success;
 }
 
 bool Cleaner::CleanupTree(const std::wstring& root, CleanupCategory category,
@@ -316,6 +331,7 @@ bool Cleaner::CleanupTree(const std::wstring& root, CleanupCategory category,
         children.push_back(entry);
     }
 
+    bool success = true;
     ULONGLONG lastReport = 0;
     for (const auto& entry : children) {
         if (stopRequested_) return false;
@@ -346,7 +362,8 @@ bool Cleaner::CleanupTree(const std::wstring& root, CleanupCategory category,
             }
 
             if (entry.is_directory(entryEc)) {
-                CleanupTree(entryPath, category, progressCb, depth + 1);
+                // 累积子目录结果：子项删除失败也要反映到整体清理状态
+                success &= CleanupTree(entryPath, category, progressCb, depth + 1);
                 // 只移除已被清空的子目录，保留仍含新文件/受保护文件的目录
                 RemoveDirectoryW(entryPath.c_str());
                 continue;
@@ -369,12 +386,14 @@ bool Cleaner::CleanupTree(const std::wstring& root, CleanupCategory category,
                 ++filesDeleted_;
             } else {
                 ++filesFailed_;
+                success = false;
             }
         } catch (...) {
             ++filesFailed_;
+            success = false;
         }
     }
-    return true;
+    return success;
 }
 
 bool Cleaner::CleanupFile(const std::wstring& path, CleanupCategory category) {

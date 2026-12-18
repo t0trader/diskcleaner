@@ -21,6 +21,14 @@ bool IsUrlChar(char c) {
            c == ':' || c == '/' || c == '%';
 }
 
+// 命名空间/协议 URL（w3.org、adobe.com 等）不是真实站点，归因时必须排除。
+bool IsNoiseOrigin(const std::wstring& origin) {
+    return origin.find(L"w3.org") != std::wstring::npos ||
+           origin.find(L"adobe.com") != std::wstring::npos ||
+           origin.find(L"purl.org") != std::wstring::npos ||
+           origin.find(L"xmlsoap.org") != std::wstring::npos;
+}
+
 // 从一段字节中提取第一个 http(s) origin（scheme://host[:port]）
 std::wstring ParseOriginFromBuffer(const std::string& data) {
     for (size_t i = 0; i + 7 < data.size(); ++i) {
@@ -94,11 +102,7 @@ std::wstring GuessOriginFromEntries(const std::wstring& bucketDir) {
         while (j < hosts.size() && hosts[j] == hosts[i]) ++j;
         const size_t count = j - i;
         const std::wstring& candidate = hosts[i];
-        const bool noise = candidate.find(L"w3.org") != std::wstring::npos ||
-                           candidate.find(L"adobe.com") != std::wstring::npos ||
-                           candidate.find(L"purl.org") != std::wstring::npos ||
-                           candidate.find(L"xmlsoap.org") != std::wstring::npos;
-        if (!noise && count > bestCount) {
+        if (!IsNoiseOrigin(candidate) && count > bestCount) {
             bestCount = count;
             best = candidate;
         }
@@ -146,20 +150,27 @@ TreeStats MeasureTree(const std::wstring& root, const std::atomic<bool>* cancel)
         } catch (...) {}
         it.increment(ec);
     }
-    if (stats.newestAge == std::numeric_limits<int64_t>::max()) stats.newestAge = 0;
+    // 保留 max 作为“未知”，交给 FormatAgeText 显示 unknown，不能伪装成 0 秒。
     return stats;
 }
 
 } // namespace
 
 std::wstring FormatAgeText(int64_t ageSeconds) {
+    if (ageSeconds == std::numeric_limits<int64_t>::max() || ageSeconds < 0) {
+        return L"unknown";
+    }
     if (ageSeconds < 3600) return L"<1h";
     const int64_t hours = ageSeconds / 3600;
     if (hours < 24) return std::to_wstring(hours) + L"h ago";
     const int64_t days = hours / 24;
     if (days < 30) return std::to_wstring(days) + L"d ago";
-    const int64_t months = days / 30;
-    if (months < 12) return std::to_wstring(months) + L"mo ago";
+    // 年与月统一按 30 天/月、12 月/年换算，避免 360~364 天显示 "0y ago"，
+    // 也避免 12 个月（360 天）与 1 年（365 天）边界重叠。
+    if (days < 365) {
+        const int64_t months = days / 30;
+        return std::to_wstring(months) + L"mo ago";
+    }
     return std::to_wstring(days / 365) + L"y ago";
 }
 
@@ -184,16 +195,18 @@ std::vector<SiteCacheEntry> AnalyzeCacheStorage(const std::wstring& cacheStorage
         }
 
         SiteCacheEntry entry;
-        entry.bucketPath = it->path().wstring();
-        std::wstring index = entry.bucketPath + L"\\index.txt";
+        const std::wstring bucketPath = it->path().wstring();
+        entry.buckets.push_back(bucketPath);
+        std::wstring index = bucketPath + L"\\index.txt";
         entry.origin = ParseOriginFromIndex(index);
-        if (entry.origin.empty()) {
-            entry.origin = GuessOriginFromEntries(entry.bucketPath);
+        // index.txt 中第一个 URL 常是命名空间（w3.org 等），与抽样路径一致地排除噪声。
+        if (entry.origin.empty() || IsNoiseOrigin(entry.origin)) {
+            entry.origin = GuessOriginFromEntries(bucketPath);
         }
         if (entry.origin.empty()) {
             entry.origin = L"(unknown origin)";
         }
-        TreeStats stats = MeasureTree(entry.bucketPath, cancel);
+        TreeStats stats = MeasureTree(bucketPath, cancel);
         entry.size = stats.size;
         entry.ageSeconds = stats.newestAge;
         entry.lastUsedText = FormatAgeText(entry.ageSeconds);
@@ -237,7 +250,9 @@ std::vector<TopEntry> GetTopEntries(const std::wstring& root, int limit,
                 entry.size = sizeEc ? 0 : static_cast<int64_t>(size);
                 std::error_code timeEc;
                 auto lastWrite = it->last_write_time(timeEc);
-                entry.ageSeconds = timeEc ? 0 : SecondsSince(lastWrite);
+                entry.ageSeconds = timeEc
+                    ? std::numeric_limits<int64_t>::max()
+                    : SecondsSince(lastWrite);
             }
             entry.lastUsedText = FormatAgeText(entry.ageSeconds);
             entries.push_back(std::move(entry));

@@ -66,6 +66,7 @@ private:
     void UpdateActionButtons();
     void UpdateStatusText(const std::wstring& text);
     void UpdateSizeText(int64_t totalSize);
+    void UpdateSelectAllState();
 
     int Scale(int value) const { return MulDiv(value, dpi_, 96); }
 
@@ -108,6 +109,10 @@ private:
 
     bool updatingList_ = false;
     bool detailsOpen_ = false;
+    // UI 线程侧的操作状态：与工作线程提前清标志解耦，避免按钮仍显示 Cancel
+    // 但 IsScanning()/IsCleaning() 已为 false 时误触发新一轮操作。
+    bool scanActive_ = false;
+    bool cleanActive_ = false;
     int64_t restorePointId_ = 0;
     int64_t cleanTotalSize_ = 0;
 };

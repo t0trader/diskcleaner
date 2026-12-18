@@ -138,7 +138,8 @@ bool IsFileOlderThan(const std::wstring& path, int thresholdHours) {
 }
 
 int64_t GetDirectorySizeFiltered(const std::wstring& path, int thresholdHours,
-                                 int64_t* fileCount, const std::atomic<bool>* cancel) {
+                                 int64_t* fileCount, const std::atomic<bool>* cancel,
+                                 bool skipIndexTxt) {
     int64_t total = 0;
     int64_t count = 0;
 
@@ -160,6 +161,8 @@ int64_t GetDirectorySizeFiltered(const std::wstring& path, int thresholdHours,
                     if (entry.is_directory(entryEc)) {
                         it.disable_recursion_pending();
                     }
+                } else if (skipIndexTxt && _wcsicmp(leaf.c_str(), L"index.txt") == 0) {
+                    // 与清理引擎保持一致：BrowserSWCache 保留 index.txt，不计入可清理量
                 } else if (entry.is_regular_file(entryEc)) {
                     std::error_code sizeEc;
                     auto size = entry.file_size(sizeEc);

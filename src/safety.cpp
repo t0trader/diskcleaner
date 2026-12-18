@@ -91,19 +91,34 @@ bool IsSafeDeleteRoot(const std::wstring& path) {
     const std::wstring programFiles = Lower(TrimTrailingSlash(ExpandPath(L"%ProgramFiles%")));
     const std::wstring programFilesX86 = Lower(TrimTrailingSlash(ExpandPath(L"%ProgramFiles(x86)%")));
 
-    static const wchar_t* kDeny[] = {
-        L"c:\\windows\\system32", L"c:\\windows\\syswow64", L"c:\\windows\\winsxs",
-        L"c:\\windows\\installer", L"c:\\windows\\fonts", L"c:\\windows\\assembly",
-        L"c:\\windows\\servicing", L"c:\\users", L"c:\\users\\public",
-        L"c:\\$recycle.bin", L"c:\\system volume information",
+    // 危险根路径按实际系统盘/系统目录动态构造，兼容非 C 盘安装。
+    // 注意这里只做“整根精确匹配”，不能按子树拒绝：许多合法类别的根路径本身
+    // 就位于 System32\spool、SysWOW64\config、WinSxS\Backup、Installer\$PatchCache$
+    // 之下，若按子树拦截会误伤这些清理项。
+    // GetSystemDrive() 形如 "C:\"，取前两个字符得到 "c:" 再拼接，避免双反斜杠。
+    std::wstring sysDrive = Lower(GetSystemDrive());
+    if (sysDrive.size() >= 2 && sysDrive[1] == L':') sysDrive = sysDrive.substr(0, 2);
+    std::vector<std::wstring> denyRoots = {
+        winDir + L"\\syswow64", winDir + L"\\winsxs",
+        winDir + L"\\installer", winDir + L"\\fonts", winDir + L"\\assembly",
+        winDir + L"\\servicing",
+        sysDrive + L"\\users", sysDrive + L"\\users\\public",
+        sysDrive + L"\\$recycle.bin", sysDrive + L"\\system volume information",
+        // 回收站与卷影副本永久禁止作为删除根（无任何类别合法地位于其下）
     };
 
     if (p == winDir || p == sysDir || p == userProfile || p == localAppData ||
         p == appData || p == programData || p == programFiles || p == programFilesX86) {
         return false;
     }
-    for (const auto* d : kDeny) {
+    for (const auto& d : denyRoots) {
         if (p == d) return false;
+        // 仅对确实不该有合法类别的下级路径使用层级判断
+        if ((d.find(L"$recycle.bin") != std::wstring::npos ||
+             d.find(L"system volume information") != std::wstring::npos) &&
+            PathEqualsOrUnder(p, d)) {
+            return false;
+        }
     }
 
     // 目录联接/符号链接一律不删

@@ -62,8 +62,11 @@ bool GetRegistryValue(const std::wstring& keyPath, const std::wstring& valueName
 // System Restore helpers (系统还原点保护)
 // 检查系统保护是否已启用
 bool IsSystemRestoreEnabled();
-// 创建系统还原点，返回序列号（0 表示失败）
+// 创建系统还原点，返回序列号（0 表示失败）。
+// 必须在修改系统前调用，修改完成后用 EndSystemRestorePoint 提交。
 int64_t CreateSystemRestorePoint(const std::wstring& description);
+// 提交系统还原点（END_SYSTEM_CHANGE），sequenceNumber 为创建时返回的序列号。
+bool EndSystemRestorePoint(int64_t sequenceNumber);
 // 打开系统还原界面（rstrui.exe）
 bool OpenSystemRestore();
 

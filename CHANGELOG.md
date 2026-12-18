@@ -1,5 +1,55 @@
 # 变更记录
 
+## [未发布] - 2026-12-14
+
+本次为代码审查后的第二轮修复，覆盖清理引擎、扫描、安全护栏、GUI、提权、站点归因与构建脚本。构建通过（Ninja/Release，0 error）。未创建提交。
+
+### 修复
+
+#### 清理引擎（[src/cleaner.cpp](src/cleaner.cpp)）
+- **Windows Update 清理范围过大**：此前清完 `Download` 后又整目录删除 `SoftwareDistribution`，会连带删除 `DataStore` 更新数据库与历史，且远超扫描显示的大小。现严格只清理扫描登记的 `Download`，与界面预估一致。
+- **服务重启不再误改用户状态**：SearchIndex / FontCache / WindowsUpdate / PrintSpooler 只重启“清理前确实在运行”的服务；原本已停止的服务保持停止，重启失败计入 skipped 统计。
+- **hiberfil 假成功**：`powercfg -h off` 执行后验证 `hiberfil.sys` 确实消失才计入释放量。
+- **递归结果累积**：`CleanupTree` 子目录递归与单文件删除的失败结果不再被丢弃，正确反映到整体状态。
+- `CrashDumpSettings` 描述改为明确“通过系统还原恢复”，不再误导为可逆开关。
+
+#### 系统命令 / 事件日志 / 还原点（[src/utils.cpp](src/utils.cpp)）
+- `ExecuteSystemCommand` 改用 `lpApplicationName` 显式指定 exe（支持含空格路径、可写命令行缓冲），并校验子进程退出码；`powercfg`/`ipconfig` 失败不再上报成功。
+- `ClearEventLogs` 检查 `EvtClearLog` 结果，一个通道都没清除成功时返回失败，不再“假成功”。
+- **系统还原点现在真正生效**：`CreateSystemRestorePoint` 检查 `nStatus`；新增 `EndSystemRestorePoint`，GUI 在清理完成/取消时提交 `END_SYSTEM_CHANGE`（此前只 BEGIN 不 END，还原点从未提交）。
+- `GetRegistryValue` 正确处理 `REG_DWORD` 与字符串类型，失败时不再写入 outValue；`IsSystemRestoreEnabled` 不再 fail-open；`ExpandGlob` 正确展开 `\Windows\Temp` 这类根相对路径。
+
+#### 扫描与安全（[src/scanner.cpp](src/scanner.cpp)、[src/safety.cpp](src/safety.cpp)）
+- PrintSpooler 扫描改用与清理一致的过滤统计（跳过符号链接/受保护数据名）。
+- 危险根路径表改为基于实际系统盘/系统目录动态构造，兼容非 C 盘安装；回收站与卷影副本按子树拒绝。保留合法清理项（System32\spool、WinSxS\Backup 等）不受影响。
+
+#### GUI（[src/gui.cpp](src/gui.cpp)、[src/gui.h](src/gui.h)）
+- 修复完成/取消竞态：新增 UI 线程侧 `scanActive_`/`cleanActive_` 状态，消除“按钮显示 Cancel 但工作线程已提前清标志”导致点击触发新一轮操作的问题；取消时同时丢弃残留的完成消息，并在取消扫描后刷新列表反映部分结果。
+- `Select All` 状态按列表实际勾选回填，消除“已勾选但列表有未勾项”的矛盾；遍历以实际列表项数为上限。
+- `WM_GETMINMAXINFO` 在窗口创建早期直接处理（`GWLP_USERDATA` 尚未设置时最小尺寸约束不再失效）；`Run()` 正确处理 `GetMessage` 返回 -1。
+
+#### 详情窗口与站点归因（[src/details.cpp](src/details.cpp)、[src/chromium_cache.cpp](src/chromium_cache.cpp)、[src/chromium_cache.h](src/chromium_cache.h)）
+- 站点归因只对 `CacheStorage` 目录执行，跳过结构不同的 `ScriptCache`。
+- 同一 origin 跨浏览器/多哈希目录合并展示（大小累加、取最近使用时间、记录全部 bucket）；按站点删除会删除该站点的所有 bucket。
+- `index.txt` 与抽样路径统一过滤 w3.org/adobe 等噪声域名。
+- “最近使用”统计：取不到时间戳显示 `unknown` 而非 `<1h`；修复 360~364 天显示 `0y ago`、12 月与 1 年边界重叠的问题。
+- 详情窗口销毁时清空 `GWLP_USERDATA`，循环异常退出时先销毁窗口再让栈对象失效，并转发 `WM_QUIT` 给主循环，避免悬空指针与消息丢失。
+
+#### 提权（[src/elevator.cpp](src/elevator.cpp)）
+- `EnablePrivilege` / `EnableOnePrivilege` 检查 `AdjustTokenPrivileges` 的 `GetLastError`，不再把“部分权限未启用”误判为成功。
+- `GetTokenInformation(TokenSessionId)` 检查返回值；`CreateProcessAsUserW` 传入独立可写、NUL 结尾的命令行缓冲。
+
+#### 构建脚本（[tools/build.ps1](tools/build.ps1)）
+- 去除硬编码绝对路径：按脚本位置定位项目根，用 `vswhere`/环境变量发现 VS 安装，构建显式 `--config Release`。
+
+### 第二轮补充修复
+
+- **扫描/清理口径完全一致**：`GetDirectorySizeFiltered` 增加 `skipIndexTxt`，BrowserSWCache 扫描时同样跳过保留的 `index.txt`，界面显示的可释放量与实际删除一致（[src/smart.cpp](src/smart.cpp)、[src/scanner.cpp](src/scanner.cpp)）。
+- **各类别清理结果正确累积**：`MemoryDump` 与默认路径循环不再无条件返回 true，逐项累积 `CleanupTree`/`CleanupFile` 结果（[src/cleaner.cpp](src/cleaner.cpp)）。
+- **提权下拉框状态一致**：当前为 SYSTEM/TI 时选择“Admin (Current)”会把下拉框恢复到实际权限级别，不再出现显示与实际不符（[src/gui.cpp](src/gui.cpp)）。
+- **Select All 状态同步**：单条勾选变化也回填 Select All 复选框（[src/gui.cpp](src/gui.cpp)）。
+- **提权到 SYSTEM / TrustedInstaller 后新窗口未前置**：旧实例在提权前调用 `AllowSetForegroundWindow(ASFW_ANY)`，`LaunchProcess` 显式以 `SW_SHOWNORMAL` 启动，新实例显示后通过 `AttachThreadInput` + 置顶切换兜底将窗口激活到前台（[src/elevator.cpp](src/elevator.cpp)、[src/gui.cpp](src/gui.cpp)）。
+
 ## [未发布] - 2026-11-20
 
 ### 新增：智能清理（Smart mode）

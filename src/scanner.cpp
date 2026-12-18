@@ -222,11 +222,12 @@ CleanupItem Scanner::ScanCategory(CleanupCategory category) {
     }
 
     if (category == CleanupCategory::PrintSpooler) {
-        // Check spooler directory
+        // 与清理引擎保持一致：使用同样的过滤统计（服务托管类别阈值为 0，
+        // 但仍跳过符号链接与受保护数据名），避免显示可清却清不掉。
         std::wstring spoolPath = GetSystemDir() + L"\\spool\\PRINTERS";
         if (DirectoryExists(spoolPath)) {
             int64_t fc = 0;
-            item.size = GetDirectorySize(spoolPath, &fc);
+            item.size = GetDirectorySizeFiltered(spoolPath, 0, &fc, &stopRequested_);
             item.fileCount = fc;
             item.path = spoolPath;
         }
@@ -257,7 +258,8 @@ CleanupItem Scanner::ScanCategory(CleanupCategory category) {
         } else if (DirectoryExists(path)) {
             item.path = path;
             int64_t fileCount = 0;
-            int64_t size = GetDirectorySizeFiltered(path, thresholdHours, &fileCount, &stopRequested_);
+            int64_t size = GetDirectorySizeFiltered(path, thresholdHours, &fileCount, &stopRequested_,
+                                                   category == CleanupCategory::BrowserSWCache);
             item.size += size;
             item.fileCount += fileCount;
         } else if (FileExists(path)) {
@@ -532,7 +534,7 @@ std::wstring Scanner::GetCategoryDescription(CleanupCategory category) {
         case CleanupCategory::ShellCache:
             return L"Windows Shell layout and state cache";
         case CleanupCategory::CrashDumpSettings:
-            return L"Disable crash dump generation via registry (reversible)";
+            return L"Disable crash dump generation and WER via registry (restore via System Restore)";
         // AI IDE / Agent tools
         case CleanupCategory::ClaudeCodeCache:
             return L"Claude Code cache, paste cache, telemetry, project history and command history";

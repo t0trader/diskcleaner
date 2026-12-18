@@ -9,8 +9,8 @@ namespace diskcleaner {
 
 // Chromium CacheStorage 中单个站点（origin）占用的离线缓存
 struct SiteCacheEntry {
-    std::wstring origin;      // 例如 https://www.mgtv.com
-    std::wstring bucketPath;  // 该站点的哈希目录
+    std::wstring origin;                // 例如 https://www.mgtv.com
+    std::vector<std::wstring> buckets;  // 该站点对应的所有哈希目录（可能跨浏览器/多份）
     int64_t size = 0;
     int64_t ageSeconds = 0;   // 最近写入距今秒数
     std::wstring lastUsedText;

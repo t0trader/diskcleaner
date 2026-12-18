@@ -1,4 +1,6 @@
 ﻿#include "utils.h"
+
+#include <cstring>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <sstream>
@@ -71,7 +73,15 @@ std::vector<std::wstring> ExpandGlob(const std::wstring& pattern) {
 
     std::vector<std::wstring> current = segments;
     if (current.empty()) {
-        current.push_back(L".");
+        // 以单个反斜杠开头（如 \Windows\Temp）是“当前盘根相对路径”，
+        // 应从当前盘符根展开，而不是相对当前工作目录。
+        if (!expanded.empty() && expanded.front() == L'\\') {
+            std::wstring cwd(MAX_PATH, L'\0');
+            DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(cwd.size()), cwd.data());
+            current.push_back(n >= 2 ? cwd.substr(0, 2) : GetSystemDrive().substr(0, 2));
+        } else {
+            current.push_back(L".");
+        }
     }
 
     for (size_t i = 0; i < rest.size(); i++) {
@@ -350,46 +360,62 @@ bool ExecuteSystemCommand(const std::wstring& command, const std::wstring& args,
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi = {};
-    std::wstring cmdLine = command + L" " + args;
+    // 用 lpApplicationName 显式指定可执行文件，避免路径含空格时命令行解析出错。
+    // lpCommandLine 首段放程序名，CreateProcessW 可能就地修改，必须传可写缓冲区。
+    std::wstring cmdLine = L"\"" + command + L"\"";
+    if (!args.empty()) cmdLine += L" " + args;
+    std::vector<wchar_t> cmdBuffer(cmdLine.begin(), cmdLine.end());
+    cmdBuffer.push_back(L'\0');
 
     BOOL result = CreateProcessW(
-        nullptr,
-        cmdLine.data(),  // CreateProcessW 可能就地修改命令行，必须传可写缓冲区
+        command.c_str(),
+        cmdBuffer.data(),
         nullptr, nullptr, FALSE,
         CREATE_NO_WINDOW,
         nullptr, nullptr,
         &si, &pi
     );
 
-    if (result) {
-        DWORD waitResult = WaitForSingleObject(pi.hProcess, timeoutMs);
-        if (waitResult == WAIT_TIMEOUT) {
-            // 超时后强制终止，避免 UI 永久卡死
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, 5000);
-        }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    if (!result) return false;
+
+    DWORD exitCode = 1;
+    DWORD waitResult = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (waitResult == WAIT_OBJECT_0) {
+        // 进程创建成功不代表命令执行成功，必须校验退出码。
+        GetExitCodeProcess(pi.hProcess, &exitCode);
     }
-    return result != FALSE;
+    if (waitResult == WAIT_TIMEOUT) {
+        // 超时后强制终止，避免 UI 永久卡死
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return waitResult == WAIT_OBJECT_0 && exitCode == 0;
 }
 
-// 在当前进程令牌上启用指定特权（失败时忽略，由后续操作自行报告）
-static void EnableProcessPrivilege(const wchar_t* name) {
+// 在当前进程令牌上启用指定特权。AdjustTokenPrivileges 返回 TRUE 也可能只启用了
+// 部分权限，必须检查 GetLastError 才能确认真正生效。
+static bool EnableProcessPrivilege(const wchar_t* name) {
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
-        return;
+        return false;
     }
     LUID luid;
-    if (LookupPrivilegeValueW(nullptr, name, &luid)) {
-        TOKEN_PRIVILEGES tp = {};
-        tp.PrivilegeCount = 1;
-        tp.Privileges[0].Luid = luid;
-        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    if (!LookupPrivilegeValueW(nullptr, name, &luid)) {
+        CloseHandle(hToken);
+        return false;
     }
+    TOKEN_PRIVILEGES tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    SetLastError(ERROR_SUCCESS);
+    AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    bool ok = (GetLastError() == ERROR_SUCCESS);
     CloseHandle(hToken);
+    return ok;
 }
 
 bool ClearEventLogs() {
@@ -403,6 +429,7 @@ bool ClearEventLogs() {
 
     std::vector<wchar_t> buffer(512);
     bool ok = true;
+    int cleared = 0;
     for (;;) {
         DWORD used = 0;
         if (!EvtNextChannelPath(hEnum, static_cast<DWORD>(buffer.size()),
@@ -416,11 +443,14 @@ bool ClearEventLogs() {
             ok = false;
             break;
         }
-        // 清除该通道日志（需要管理员权限；个别受保护通道会失败，忽略）
-        EvtClearLog(nullptr, buffer.data(), nullptr, 0);
+        // 个别受保护/已被其他进程占用的通道会失败；只要有通道被成功清除即视为有效操作。
+        if (EvtClearLog(nullptr, buffer.data(), nullptr, 0)) {
+            ++cleared;
+        }
     }
     EvtClose(hEnum);
-    return ok;
+    // 枚举本身失败，或一个通道都没清除成功，都返回失败，避免“假成功”。
+    return ok && cleared > 0;
 }
 
 bool FlushDNSCache() {
@@ -542,14 +572,38 @@ bool GetRegistryValue(const std::wstring& keyPath, const std::wstring& valueName
     LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, keyPath.c_str(), 0, KEY_READ, &hKey);
     if (rc != ERROR_SUCCESS) return false;
 
-    wchar_t buffer[256] = {};
-    DWORD bufferSize = sizeof(buffer);
-    rc = RegQueryValueExW(hKey, valueName.c_str(), nullptr, nullptr,
-        reinterpret_cast<LPBYTE>(buffer), &bufferSize);
+    DWORD type = 0;
+    DWORD bufferSize = sizeof(DWORD);
+    std::vector<BYTE> buffer(bufferSize, 0);
+    rc = RegQueryValueExW(hKey, valueName.c_str(), nullptr, &type,
+        buffer.data(), &bufferSize);
+    if (rc == ERROR_MORE_DATA) {
+        buffer.resize(bufferSize);
+        rc = RegQueryValueExW(hKey, valueName.c_str(), nullptr, &type,
+            buffer.data(), &bufferSize);
+    }
+    if (rc != ERROR_SUCCESS) {
+        RegCloseKey(hKey);
+        return false;
+    }
 
-    outValue = buffer;
+    if (type == REG_DWORD && bufferSize >= sizeof(DWORD)) {
+        DWORD value = 0;
+        std::memcpy(&value, buffer.data(), sizeof(value));
+        outValue = std::to_wstring(value);
+    } else if ((type == REG_SZ || type == REG_EXPAND_SZ) && bufferSize >= sizeof(wchar_t)) {
+        // 以 NUL 结尾可能为 0、1 或 2 个 wchar_t，用 traits 计算实际长度后再 trim。
+        std::wstring s(reinterpret_cast<const wchar_t*>(buffer.data()),
+                       bufferSize / sizeof(wchar_t));
+        const size_t nul = s.find(L'\0');
+        if (nul != std::wstring::npos) s.resize(nul);
+        outValue = std::move(s);
+    } else {
+        RegCloseKey(hKey);
+        return false;
+    }
     RegCloseKey(hKey);
-    return rc == ERROR_SUCCESS;
+    return true;
 }
 
 // ============================================
@@ -569,8 +623,9 @@ bool IsSystemRestoreEnabled() {
         reinterpret_cast<LPBYTE>(&disableSR), &size);
     RegCloseKey(hKey);
 
-    if (rc == ERROR_SUCCESS && disableSR != 0) return false;
-    return true;
+    // 查询失败时不能假定“已启用”（fail-open）；按最保守处理返回 false。
+    if (rc != ERROR_SUCCESS) return false;
+    return disableSR == 0;
 }
 
 int64_t CreateSystemRestorePoint(const std::wstring& description) {
@@ -584,10 +639,24 @@ int64_t CreateSystemRestorePoint(const std::wstring& description) {
               description.c_str(), _TRUNCATE);
 
     STATEMGRSTATUS status = {};
-    if (SRSetRestorePointW(&rpInfo, &status)) {
-        return static_cast<int64_t>(status.llSequenceNumber);
-    }
-    return 0;
+    if (!SRSetRestorePointW(&rpInfo, &status)) return 0;
+    // SRSetRestorePoint 返回 TRUE 时 nStatus 仍可能携带错误状态。
+    if (status.nStatus != ERROR_SUCCESS) return 0;
+    return static_cast<int64_t>(status.llSequenceNumber);
+}
+
+bool EndSystemRestorePoint(int64_t sequenceNumber) {
+    if (sequenceNumber == 0) return false;
+    // MSDN 要求 BEGIN_SYSTEM_CHANGE 之后必须配对 END_SYSTEM_CHANGE，
+    // 否则还原点不会被提交，回滚保护形同虚设。
+    RESTOREPOINTINFOW rpInfo = {};
+    rpInfo.dwEventType = END_SYSTEM_CHANGE;
+    rpInfo.dwRestorePtType = MODIFY_SETTINGS;
+    rpInfo.llSequenceNumber = sequenceNumber;
+
+    STATEMGRSTATUS status = {};
+    if (!SRSetRestorePointW(&rpInfo, &status)) return false;
+    return status.nStatus == ERROR_SUCCESS;
 }
 
 bool OpenSystemRestore() {

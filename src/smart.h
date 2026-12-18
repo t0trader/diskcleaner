@@ -19,8 +19,11 @@ std::wstring FindRunningProcess(const std::vector<std::wstring>& names);
 bool IsServiceManagedCategory(CleanupCategory category);
 
 // 统计目录中 mtime 早于阈值（小时）的文件；thresholdHours<=0 表示不过滤。
+// skipIndexTxt=true 时跳过 CacheStorage 的 index.txt（清理阶段会保留它，扫描也需排除，
+// 保证界面显示的“可释放量”与实际一致）。
 int64_t GetDirectorySizeFiltered(const std::wstring& path, int thresholdHours,
-                                 int64_t* fileCount, const std::atomic<bool>* cancel);
+                                 int64_t* fileCount, const std::atomic<bool>* cancel,
+                                 bool skipIndexTxt = false);
 
 // 单个文件是否足够旧（可删除）。访问失败时按“足够旧”处理，由删除阶段决定成败。
 bool IsFileOlderThan(const std::wstring& path, int thresholdHours);

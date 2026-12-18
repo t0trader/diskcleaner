@@ -157,9 +157,12 @@ bool Elevator::EnablePrivilege(const std::wstring& privilegeName) {
         return false;
     }
 
-    BOOL result = AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    // AdjustTokenPrivileges 返回 TRUE 只表示函数成功，权限可能并未全部启用。
+    SetLastError(ERROR_SUCCESS);
+    AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    bool ok = (GetLastError() == ERROR_SUCCESS);
     CloseHandle(hToken);
-    return result != FALSE;
+    return ok;
 }
 
 bool Elevator::ElevateTo(ElevateLevel level, std::wstring* err,
@@ -179,10 +182,14 @@ bool Elevator::ElevateTo(ElevateLevel level, std::wstring* err,
 
         case ElevateLevel::System:
             if (current == L"SYSTEM") return true;
+            // 允许即将启动的新实例抢占前台：否则新窗口会被后台化，
+            // 旧进程退出后新窗口仍留在其他窗口后面。
+            AllowSetForegroundWindow(ASFW_ANY);
             return RunAsSystem(GetModulePath(), args, err);
 
         case ElevateLevel::TrustedInstaller:
             if (current == L"TrustedInstaller") return true;
+            AllowSetForegroundWindow(ASFW_ANY);
             return RunAsTrustedInstaller(GetModulePath(), args, err);
     }
     return false;
@@ -199,7 +206,11 @@ bool Elevator::EnableSeDebugPrivilege(DWORD& sessionId, std::wstring* err) {
         return false;
     }
     DWORD len = 0;
-    GetTokenInformation(hToken, TokenSessionId, &sessionId, sizeof(DWORD), &len);
+    if (!GetTokenInformation(hToken, TokenSessionId, &sessionId, sizeof(DWORD), &len)) {
+        CloseHandle(hToken);
+        if (err) *err = L"GetTokenInformation(TokenSessionId) failed";
+        return false;
+    }
 
     LUID luid;
     if (!LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
@@ -250,6 +261,8 @@ void Elevator::EnableOnePrivilege(HANDLE hToken, const wchar_t* name) {
     tp.PrivilegeCount = 1;
     tp.Privileges[0].Luid = luid;
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    // 清零 LastError 后才能判断权限是否真正全部启用。
+    SetLastError(ERROR_SUCCESS);
     AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
 }
 
@@ -329,13 +342,19 @@ bool Elevator::LaunchProcess(const std::wstring& exePath, const std::wstring& ar
     std::wstring exeDir = std::filesystem::path(exePath).parent_path().wstring();
     std::wstring cmdLine = L"\"" + exePath + L"\"";
     if (!args.empty()) cmdLine += L" " + args;
+    // CreateProcessAsUserW 会就地修改命令行缓冲，必须传独立的可写缓冲并以 NUL 结尾。
+    std::vector<wchar_t> cmdBuffer(cmdLine.begin(), cmdLine.end());
+    cmdBuffer.push_back(L'\0');
 
     STARTUPINFOW si = { sizeof(si) };
     si.lpDesktop = const_cast<LPWSTR>(L"WinSta0\\Default");
+    // 明确以普通方式显示新实例，避免从 SYSTEM/TI 令牌启动时窗口被隐藏或最小化。
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi = {};
 
     // GUI 程序不能使用 CREATE_NEW_CONSOLE，否则会额外弹出一个控制台窗口
-    BOOL ok = ::CreateProcessAsUserW(hPrimaryToken, exePath.c_str(), cmdLine.data(),
+    BOOL ok = ::CreateProcessAsUserW(hPrimaryToken, exePath.c_str(), cmdBuffer.data(),
         nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT, nullptr,
         exeDir.empty() ? nullptr : exeDir.c_str(), &si, &pi);
     if (ok) {

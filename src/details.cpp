@@ -7,6 +7,7 @@
 
 #include <commctrl.h>
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -108,12 +109,34 @@ void LoadData(DetailsState* state) {
 
     if (state->siteMode) {
         for (const auto& path : GetCategoryPaths(state->category)) {
+            // 站点归因只适用于 CacheStorage（按 origin 分桶，含 index.txt）。
+            // ScriptCache 不是 origin bucket 结构，分析它只会得到 unknown origin。
+            if (path.find(L"CacheStorage") == std::wstring::npos) continue;
             if (!DirectoryExists(path)) continue;
             auto sites = AnalyzeCacheStorage(path, nullptr);
             for (auto& site : sites) {
                 if (site.size > 0) state->sites.push_back(std::move(site));
             }
         }
+        // 同一站点可能在多个浏览器/多个哈希目录中出现，按 origin 合并，
+        // 保留每个 bucket 的路径以便按站点删除，并取最近一次使用时间与最新路径集。
+        std::map<std::wstring, SiteCacheEntry> merged;
+        for (auto& site : state->sites) {
+            auto it = merged.find(site.origin);
+            if (it == merged.end()) {
+                merged.emplace(site.origin, std::move(site));
+            } else {
+                SiteCacheEntry& dst = it->second;
+                dst.size += site.size;
+                for (auto& bucket : site.buckets) dst.buckets.push_back(std::move(bucket));
+                if (site.ageSeconds < dst.ageSeconds) {
+                    dst.ageSeconds = site.ageSeconds;
+                    dst.lastUsedText = site.lastUsedText;
+                }
+            }
+        }
+        state->sites.clear();
+        for (auto& kv : merged) state->sites.push_back(std::move(kv.second));
         std::sort(state->sites.begin(), state->sites.end(),
             [](const SiteCacheEntry& a, const SiteCacheEntry& b) { return a.size > b.size; });
     } else {
@@ -163,15 +186,20 @@ void DeleteSelected(DetailsState* state) {
     int64_t freed = 0;
     int failed = 0;
     for (size_t idx : selected) {
-        const std::wstring path = state->sites[idx].bucketPath;
-        if (!IsSafeDeleteRoot(path)) {
-            ++failed;
-            continue;
-        }
-        if (RemoveTreeForce(path)) {
-            freed += state->sites[idx].size;
-        } else {
-            ++failed;
+        const SiteCacheEntry& site = state->sites[idx];
+        // 一个站点可能对应多个 bucket（跨浏览器/多份），逐个删除；
+        // 只要有任意一个 bucket 失败就计入 failed，避免虚报整站清理成功。
+        for (const auto& path : site.buckets) {
+            if (!IsSafeDeleteRoot(path)) {
+                ++failed;
+                continue;
+            }
+            if (RemoveTreeForce(path)) {
+                // 无法按 bucket 精确拆分已合并的大小，按 bucket 数均摊估算释放量。
+                freed += site.size / static_cast<int64_t>(site.buckets.size());
+            } else {
+                ++failed;
+            }
         }
     }
 
@@ -308,6 +336,10 @@ LRESULT CALLBACK DetailsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // 否则会连带结束主窗口的消息循环，表现为整个程序退出。
             PostThreadMessageW(GetCurrentThreadId(), WM_DETAILS_CLOSED, 0, 0);
             return 0;
+        case WM_NCDESTROY:
+            // 窗口销毁后清空用户数据，避免指向栈上 DetailsState 的悬空指针。
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -359,13 +391,22 @@ void ShowCategoryDetails(HWND parent, HINSTANCE instance,
     UpdateWindow(hwnd);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL ret = 0;
+    while ((ret = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (msg.message == WM_DETAILS_CLOSED) break;
+        // 该模态循环取本线程全部消息；只分发属于详情窗口的消息，
+        // 主窗口的消息留给外层循环，避免在父窗口被禁用时误处理。
+        if (msg.hwnd && msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd)) {
+            continue;
+        }
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    // WM_QUIT/-1 退出循环时窗口可能仍存在，先销毁它再让栈上 state 失效。
+    if (ret <= 0 && IsWindow(hwnd)) DestroyWindow(hwnd);
+    if (ret == 0) PostQuitMessage(static_cast<int>(msg.wParam));  // 转发给主循环
 
     if (IsWindow(parent)) {
         EnableWindow(parent, TRUE);

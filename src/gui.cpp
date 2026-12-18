@@ -15,6 +15,34 @@ static HMENU MakeMenuID(int id) {
     return reinterpret_cast<HMENU>(static_cast<INT_PTR>(id));
 }
 
+// 将窗口激活到前台。提权切换后新进程（SYSTEM/TrustedInstaller）的窗口
+// 可能因系统前台锁留在后台，这里用 AttachThreadInput + 置顶切换做兜底。
+static void BringWindowToForeground(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    if (GetForegroundWindow() == hwnd) return;
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    DWORD thisThread = GetCurrentThreadId();
+    bool attached = false;
+    if (fgThread && fgThread != thisThread) {
+        attached = AttachThreadInput(thisThread, fgThread, TRUE) != FALSE;
+    }
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) AttachThreadInput(thisThread, fgThread, FALSE);
+    if (GetForegroundWindow() == hwnd) return;
+
+    // 兜底：短暂置顶再取消置顶，强制把窗口提到最上层。
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+}
+
 // 列表列宽（96 DPI 基准），实际使用时按当前 DPI 缩放
 static const int kColumnWidths[] = {180, 60, 280, 100, 80};
 
@@ -158,16 +186,19 @@ bool MainWindow::Create(HINSTANCE hInstance, int nCmdShow,
         ShowWindow(hWnd_, nCmdShow);
     }
     UpdateWindow(hWnd_);
+    BringWindowToForeground(hWnd_);
     return true;
 }
 
 int MainWindow::Run() {
     MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL ret = 0;
+    // GetMessage 返回 -1 表示出错；若当作继续循环会陷入忙转。
+    while ((ret = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    return static_cast<int>(msg.wParam);
+    return ret < 0 ? 1 : static_cast<int>(msg.wParam);
 }
 
 LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -176,6 +207,17 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         auto pWindow = reinterpret_cast<MainWindow*>(pCreate->lpCreateParams);
         SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pWindow));
         return pWindow->HandleMessage(hWnd, msg, wParam, lParam);
+    }
+    // WM_GETMINMAXINFO 在 WM_CREATE 之前、GWLP_USERDATA 尚未设置时到达，
+    // 这里直接约束最小尺寸，保证工具条不与提权选择框重叠。
+    if (msg == WM_GETMINMAXINFO) {
+        UINT dpi = GetDpiForWindow(hWnd);
+        if (dpi == 0) dpi = GetDpiForSystem();
+        if (dpi == 0) dpi = 96;
+        auto mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = MulDiv(860, static_cast<int>(dpi), 96);
+        mmi->ptMinTrackSize.y = MulDiv(560, static_cast<int>(dpi), 96);
+        return 0;
     }
 
     auto pWindow = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
@@ -228,6 +270,7 @@ LRESULT MainWindow::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_SCAN_COMPLETE: {
+            scanActive_ = false;
             UpdateActionButtons();
             UpdateListView();
             SendMessageW(hProgressBar_, PBM_SETPOS, 100, 0);
@@ -258,6 +301,7 @@ LRESULT MainWindow::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_CLEAN_COMPLETE: {
+            cleanActive_ = false;
             int64_t bytesFreed = static_cast<int64_t>(wParam);
             int64_t filesDeleted = static_cast<int64_t>(lParam);
             int64_t filesFailed = cleaner_->GetFilesFailed();
@@ -279,8 +323,14 @@ LRESULT MainWindow::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (skippedApps > 0) {
                 status += L", " + std::to_wstring(skippedApps) + L" categories skipped (app running)";
             }
+            // 修改完成，提交还原点（BEGIN 之后必须配对 END，否则还原点不会生效）。
             if (restorePointId_ != 0) {
-                status += L" (restore point created)";
+                if (EndSystemRestorePoint(restorePointId_)) {
+                    status += L" (restore point created)";
+                } else {
+                    status += L" (restore point NOT committed - check System Restore)";
+                }
+                restorePointId_ = 0;
             }
             UpdateStatusText(status);
             MessageBoxW(hWnd_, status.c_str(), L"Cleanup Complete", MB_OK | MB_ICONINFORMATION);
@@ -328,7 +378,16 @@ void MainWindow::OnCommand(int id, int notifyCode) {
         case IDC_ELEVATE_COMBO:
             if (notifyCode == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(hElevateCombo_, CB_GETCURSEL, 0, 0));
-                if (sel != 1 && sel != 2) break;
+                if (sel != 1 && sel != 2) {
+                    // 无法降权回 Admin；若当前是 SYSTEM/TI，恢复下拉框到实际级别，
+                    // 避免显示“Admin (Current)”却仍以高权限运行的误导状态。
+                    std::wstring current = Elevator::GetCurrentLevel();
+                    int selIdx = 0;
+                    if (current == L"SYSTEM") selIdx = 1;
+                    else if (current == L"TrustedInstaller") selIdx = 2;
+                    SendMessageW(hElevateCombo_, CB_SETCURSEL, selIdx, 0);
+                    break;
+                }
 
                 ElevateLevel level = (sel == 1) ? ElevateLevel::System
                                                 : ElevateLevel::TrustedInstaller;
@@ -406,6 +465,7 @@ void MainWindow::OnNotify(NMHDR* pNMHDR) {
     bool checked = ListView_GetCheckState(hListView_, index) != 0;
     scanner_->SetItemEnabled(static_cast<CleanupCategory>(index), checked);
     UpdateSizeText(scanner_->GetTotalSize());
+    UpdateSelectAllState();
 }
 
 void MainWindow::OnDpiChanged(int dpi, RECT* pRect) {
@@ -809,11 +869,24 @@ void MainWindow::UpdateListView() {
     }
     updatingList_ = false;
     UpdateSizeText(scanner_->GetTotalSize());
+    UpdateSelectAllState();
+}
+
+void MainWindow::UpdateSelectAllState() {
+    // 依据实际勾选情况回填 Select All：只有全部勾选时才显示 CHECKED，
+    // 否则显示 UNCHECKED，消除“Select All 已勾但列表有未勾项”的矛盾。
+    const int count = ListView_GetItemCount(hListView_);
+    bool allChecked = count > 0;
+    for (int i = 0; i < count && allChecked; ++i) {
+        if (!ListView_GetCheckState(hListView_, i)) allChecked = false;
+    }
+    SendMessageW(hSelectAllCheck_, BM_SETCHECK, allChecked ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void MainWindow::UpdateActionButtons() {
-    const bool scanning = scanner_->IsScanning();
-    const bool cleaning = cleaner_->IsCleaning();
+    // 以 UI 线程状态为准，避免工作线程提前清标志造成按钮状态与可点击行为脱节。
+    const bool scanning = scanActive_;
+    const bool cleaning = cleanActive_;
 
     SetWindowTextW(hScanButton_, scanning ? L"Cancel" : L"Scan");
     SetWindowTextW(hCleanButton_, cleaning ? L"Cancel" : L"Clean");
@@ -860,14 +933,18 @@ void MainWindow::UpdateSizeText(int64_t totalSize) {
 }
 
 void MainWindow::OnScanClick() {
-    if (scanner_->IsScanning()) {
+    if (scanActive_) {
         scanner_->StopScan();
+        // 进度消息与完成消息都要丢弃，避免取消后被残留的完成消息覆盖状态。
         DrainProgressMessages(hWnd_, WM_SCAN_PROGRESS);
+        DrainProgressMessages(hWnd_, WM_SCAN_COMPLETE);
+        scanActive_ = false;
         UpdateActionButtons();
+        UpdateListView();  // 反映取消前已扫描到的部分结果
         UpdateStatusText(L"Scan cancelled");
         return;
     }
-    if (cleaner_->IsCleaning()) return;  // 清理期间不允许启动扫描
+    if (cleanActive_) return;  // 清理期间不允许启动扫描
 
     UpdateStatusText(L"Scanning...");
     SendMessageW(hProgressBar_, PBM_SETPOS, 0, 0);
@@ -880,19 +957,27 @@ void MainWindow::OnScanClick() {
         PostMessageW(hWnd_, WM_SCAN_COMPLETE, 0, 0);
     });
 
+    scanActive_ = true;
     scanner_->StartScan();
     UpdateActionButtons();
 }
 
 void MainWindow::OnCleanClick() {
-    if (cleaner_->IsCleaning()) {
+    if (cleanActive_) {
         cleaner_->StopCleanup();
+        // 取消前可能已删除部分内容，仍需提交还原点以便回滚。
+        if (restorePointId_ != 0) {
+            EndSystemRestorePoint(restorePointId_);
+            restorePointId_ = 0;
+        }
         DrainProgressMessages(hWnd_, WM_CLEAN_PROGRESS);
+        DrainProgressMessages(hWnd_, WM_CLEAN_COMPLETE);
+        cleanActive_ = false;
         UpdateActionButtons();
         UpdateStatusText(L"Cleanup cancelled");
         return;
     }
-    if (scanner_->IsScanning()) return;  // 扫描期间不允许清理
+    if (scanActive_) return;  // 扫描期间不允许清理
 
     auto results = scanner_->GetResults();
     int64_t totalSize = scanner_->GetTotalSize();
@@ -982,6 +1067,7 @@ void MainWindow::OnCleanClick() {
         PostMessageW(hWnd_, WM_CLEAN_COMPLETE, static_cast<WPARAM>(bytesFreed), static_cast<LPARAM>(filesDeleted));
     });
 
+    cleanActive_ = true;
     cleaner_->StartCleanup(results);
     UpdateActionButtons();
 }
@@ -990,13 +1076,16 @@ void MainWindow::OnSelectAllClick() {
     // BS_AUTOCHECKBOX 已切换控件状态，以控件实际状态为准（可能被用户单独取消过某些项）
     const bool checked = SendMessageW(hSelectAllCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
+    // 以列表实际项数为上限，避免扫描前/取消后列表项不足时改动不存在的索引。
+    const int count = ListView_GetItemCount(hListView_);
     updatingList_ = true;
-    for (int i = 0; i < static_cast<int>(CleanupCategory::Count); i++) {
+    for (int i = 0; i < count; i++) {
         ListView_SetCheckState(hListView_, i, checked);
         scanner_->SetItemEnabled(static_cast<CleanupCategory>(i), checked);
     }
     updatingList_ = false;
     UpdateSizeText(scanner_->GetTotalSize());
+    SendMessageW(hSelectAllCheck_, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void MainWindow::OnRestoreClick() {
